@@ -85,6 +85,10 @@ class CreditHygieneAudit(BaseModel):
     utilization_guidance: str = Field(description="Localized guidance enforcing 30% recommendation and 50% ceiling")
     score_assessment: str
     recent_inquiries_assessment: str
+    total_credit_limit_inr: float = Field(default=0.0, ge=0.0)
+    total_outstanding_inr: float = Field(default=0.0, ge=0.0)
+    paydown_for_30_pct_inr: float = Field(default=0.0, ge=0.0)
+    paydown_for_50_pct_inr: float = Field(default=0.0, ge=0.0)
 
 
 class MidCyclePrepaymentAdviceOutput(BaseModel):
@@ -112,6 +116,10 @@ class HowYourSpendsCapitalize(BaseModel):
     primary_spend_driver: str
     capitalization_strategy: str
     category_breakdown: List[CategoryCapitalizationItem] = Field(default_factory=list)
+    unclaimed_annual_value_inr: float = Field(default=0.0, ge=0.0)
+    luxury_value_inr: float = Field(default=0.0, ge=0.0)
+    net_roi_inr: float = Field(default=0.0)
+    effective_reward_rate_pct: float = Field(default=0.0, ge=0.0)
 
 
 class RedemptionWisdom(BaseModel):

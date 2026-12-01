@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Union
 from uuid import UUID, uuid4
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from src.cibil_parser import CibilParsedReport, ExtractedCreditCardTradeline, ExtractedLoanTradeline
 from src.crypto import IdentityTokenManager, PanHasher, VaultCryptoEngine
@@ -47,7 +47,7 @@ class ProgressiveProfileInput(BaseModel):
 
 
 class ManualScoreInput(BaseModel):
-    credit_score: int = Field(ge=300, le=900)
+    credit_score: int = Field(ge=300, le=900, validation_alias=AliasChoices("credit_score", "score"))
     pan_number: Optional[str] = None
     date_of_birth: Optional[date] = None
     monthly_income_tier: Optional[IncomeTierEnum] = Field(default=IncomeTierEnum.TIER_3_50K_TO_1L)

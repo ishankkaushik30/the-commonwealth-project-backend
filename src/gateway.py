@@ -1322,11 +1322,14 @@ def create_gateway_app(
             else:
                 tier = "TIER_3_50K_TO_1L"
 
-        credit_score = None
-        inquiries = 0
+        credit_score = req_payload.get("credit_score")
+        inquiries = req_payload.get("recent_hard_inquiries_6m")
         if auth.is_authenticated and auth.user_id in user_hydration_store:
-            credit_score = user_hydration_store[auth.user_id].profile_screen.credit_score
-            inquiries = user_hydration_store[auth.user_id].profile_screen.recent_hard_inquiries_6m
+            if credit_score is None:
+                credit_score = user_hydration_store[auth.user_id].profile_screen.credit_score
+            if inquiries is None:
+                inquiries = user_hydration_store[auth.user_id].profile_screen.recent_hard_inquiries_6m
+        inquiries = int(inquiries) if inquiries is not None else 0
 
         lang = req_payload.get("preferred_language", getattr(request.state, "locale", DEFAULT_LOCALE)).upper()
         if lang not in ("EN", "HI", "HINGLISH"):

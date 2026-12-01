@@ -6,7 +6,7 @@ Phase 4: Deterministic Backend Calculation Engines (Section 6.1)
 
 from typing import Dict, List, Optional, Union
 from uuid import UUID
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from src.models import UtilizationZoneEnum
 
@@ -17,10 +17,14 @@ GUARDRAIL_UTIL_PCT: float = 50.0    # CIBIL & credit bureau maximum ceiling
 
 class CardUtilizationInput(BaseModel):
     card_id: str
-    credit_limit_inr: float = Field(ge=0)
-    current_outstanding_inr: float = Field(default=0.0, ge=0)
+    credit_limit_inr: float = Field(ge=0, validation_alias=AliasChoices("credit_limit_inr", "credit_limit"))
+    current_outstanding_inr: float = Field(
+        default=0.0,
+        ge=0,
+        validation_alias=AliasChoices("current_outstanding_inr", "current_outstanding"),
+    )
     billing_cycle_day: int = Field(default=15, ge=1, le=31)
-    is_oldest_card: bool = False
+    is_oldest_card: bool = Field(default=False, validation_alias=AliasChoices("is_oldest_card", "is_anchor_oldest"))
 
 
 class UtilizationMetrics(BaseModel):

@@ -74,12 +74,17 @@ class SpendCapitalizationOrchestrator:
         """
         Gathers inputs and pre-computes all deterministic flags, card simulations, and catalog grounding.
         """
+        # Normalize spend keys so both backend canonical ("upispend") and frontend ("upi_offline") work uniformly
+        normalized_spends: Dict[str, float] = {k: float(v or 0.0) for k, v in monthly_spend_profile.items()}
+        if "upispend" not in normalized_spends and "upi_offline" in normalized_spends:
+            normalized_spends["upispend"] = normalized_spends.pop("upi_offline")
+
         # Convert cards for utilization engine
         util_inputs = [
             CardUtilizationInput(
                 card_id=c.get("card_id", c.get("card_catalog_id", "CARD_UNKNOWN")),
-                credit_limit_inr=float(c.get("credit_limit_inr", 100000.0)),
-                current_outstanding_inr=float(c.get("current_outstanding_inr", 0.0)),
+                credit_limit_inr=float(c.get("credit_limit_inr", c.get("credit_limit", 100000.0))),
+                current_outstanding_inr=float(c.get("current_outstanding_inr", c.get("current_outstanding", 0.0))),
                 billing_cycle_day=c.get("billing_cycle_day", 15)
             )
             for c in existing_cards
@@ -88,7 +93,7 @@ class SpendCapitalizationOrchestrator:
         util_metrics = UtilizationEngine.calculate_utilization(util_inputs)
 
         # Pre-compute mid-cycle prepayment
-        total_monthly_spend = sum(monthly_spend_profile.values())
+        total_monthly_spend = sum(normalized_spends.values())
         mid_cycle = UtilizationEngine.evaluate_mid_cycle_prepayment(
             monthly_spend_inr=total_monthly_spend,
             total_limit_inr=util_metrics.total_limit_inr,
@@ -111,7 +116,7 @@ class SpendCapitalizationOrchestrator:
 
         for c in existing_cards:
             cid = c.get("card_id", c.get("card_catalog_id", "CARD_UNKNOWN"))
-            is_anchor = bool(c.get("is_anchor_oldest", False))
+            is_anchor = bool(c.get("is_anchor_oldest", c.get("is_oldest_card", False)))
             if is_anchor or not oldest_card_id:
                 oldest_card_id = cid
 
@@ -126,8 +131,8 @@ class SpendCapitalizationOrchestrator:
                     card_id=cid,
                     card_catalog_id=catalog_id,
                     custom_card_label=c.get("custom_card_label"),
-                    credit_limit_inr=float(c.get("credit_limit_inr", 100000.0)),
-                    current_outstanding_inr=float(c.get("current_outstanding_inr", 0.0)),
+                    credit_limit_inr=float(c.get("credit_limit_inr", c.get("credit_limit", 100000.0))),
+                    current_outstanding_inr=float(c.get("current_outstanding_inr", c.get("current_outstanding", 0.0))),
                     billing_cycle_day=c.get("billing_cycle_day"),
                     is_anchor_oldest=is_anchor,
                     opened_month_year=c.get("opened_month_year")
@@ -151,7 +156,7 @@ class SpendCapitalizationOrchestrator:
             inquiry_cooldown_active=(recent_hard_inquiries_6m >= 2),
             eligible_catalog_subset=eligible_subset,
             existing_cards=parsed_existing_cards,
-            monthly_spend_profile=monthly_spend_profile,
+            monthly_spend_profile=normalized_spends,
             credit_score=credit_score,
             recent_hard_inquiries_6m=recent_hard_inquiries_6m
         )
@@ -219,7 +224,11 @@ class SpendCapitalizationOrchestrator:
             "utilization_zone": det.utilization_zone,
             "utilization_guidance": guidance,
             "score_assessment": score_txt,
-            "recent_inquiries_assessment": inq_txt
+            "recent_inquiries_assessment": inq_txt,
+            "total_credit_limit_inr": det.total_credit_limit_inr,
+            "total_outstanding_inr": det.total_outstanding_inr,
+            "paydown_for_30_pct_inr": det.paydown_30_pct_inr,
+            "paydown_for_50_pct_inr": det.paydown_50_pct_inr,
         }
 
         # 3. Mid-Cycle Prepayment Advice
@@ -353,6 +362,28 @@ class SpendCapitalizationOrchestrator:
             "mandatory_rupay_upi_card": mandatory_rupay,
             "core_and_luxury_cards": core_cards
         }
+
+        # Populate aggregate ROI summary on spends_cap from deterministic category & card calculations
+        unclaimed_annual = round(sum(item["annual_benefit_inr"] for item in cat_breakdown), 2)
+        total_fees_with_gst = round(
+            (mandatory_rupay["annual_fee_inr"] + sum(c["annual_fee_inr"] for c in core_cards)) * 1.18,
+            2,
+        )
+        is_luxury_tier = context.monthly_income_tier in (
+            IncomeTierEnum.TIER_3_50K_TO_1L.value,
+            IncomeTierEnum.TIER_3_50K_TO_1_5L.value,
+            IncomeTierEnum.TIER_4_1L_TO_3L.value,
+            IncomeTierEnum.TIER_4_1_5L_TO_3L.value,
+            IncomeTierEnum.TIER_5_3L_PLUS.value,
+        )
+        luxury_val = round(unclaimed_annual * (2.0 if is_luxury_tier else 1.0), 2)
+        net_roi_val = round(luxury_val - total_fees_with_gst, 2)
+        total_annual_spend = total_monthly_spend * 12.0
+        err_pct = round((net_roi_val / total_annual_spend) * 100.0, 2) if total_annual_spend > 0 else 0.0
+        spends_cap["unclaimed_annual_value_inr"] = unclaimed_annual
+        spends_cap["luxury_value_inr"] = luxury_val
+        spends_cap["net_roi_inr"] = net_roi_val
+        spends_cap["effective_reward_rate_pct"] = max(0.0, err_pct)
 
         # 9. Existing Portfolio Diagnostics (Keep/Downgrade/Close Matrix)
         portfolio_matrix: List[Dict[str, Any]] = []
