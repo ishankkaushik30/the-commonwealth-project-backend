@@ -4,9 +4,14 @@ Parent Legal Entity: J Qube Innovations Private Limited
 Phase 5: Tab 4B Spend & Earn Intelligence (Sections 5.2, 9.1–9.3)
 """
 
+import json
+import logging
+import os
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Union
 from uuid import UUID
+
+logger = logging.getLogger("twp.orchestrator")
 
 from src.catalog_store import CardCatalogRepository
 from src.engines import (
@@ -14,6 +19,7 @@ from src.engines import (
     CardRecommendationCandidate,
     CardRewardProfile,
     CardUtilizationInput,
+    DevaluationAndLaunchMatcher,
     RewardEngine,
     TierRoutingEngine,
     UtilizationEngine,
@@ -42,6 +48,27 @@ from src.orchestrator.contracts import (
 )
 from src.orchestrator.linter import PostLLMOutputLinter, lint_llm_output
 from src.orchestrator.system_prompt import get_system_prompt
+
+
+# Mapping from user spend profile keys to (catalog earn rule key, exclusion key, display label)
+_SPEND_CATEGORY_META: Dict[str, tuple] = {
+    "upispend": ("upispend", "upi", "UPI & Merchant QR"),
+    "upi_offline": ("upispend", "upi", "UPI & Merchant QR"),
+    "online_shopping": ("online_shopping", "online_shopping", "Online Shopping"),
+    "utilities_bills": ("utility_bills", "utility", "Utilities & Bills"),
+    "groceries": ("groceries_supermarket", "groceries", "Groceries"),
+    "dining_food_delivery": ("dining_entertainment", "dining", "Dining & Food"),
+    "dining_entertainment": ("dining_entertainment", "dining", "Dining & Food"),
+    "flights_hotels": ("flights_hotels", "travel", "Travel, Flights & Hotels"),
+    "international": ("international_forex", "international", "Forex & International"),
+    "fuel": ("fuel", "fuel", "Fuel"),
+    "rent": ("rent", "rent", "Rent"),
+    "government_tax": ("government", "government", "Tax & Government"),
+    "wallet_reloads": ("wallet", "wallet", "Wallet Reloads"),
+    "education": ("base", "education", "Education"),
+    "entertainment_movies": ("dining_entertainment", "entertainment", "Entertainment"),
+    "others": ("base", "others", "Everyday & Others"),
+}
 
 
 class SpendCapitalizationOrchestrator:
@@ -76,8 +103,10 @@ class SpendCapitalizationOrchestrator:
         """
         # Normalize spend keys so both backend canonical ("upispend") and frontend ("upi_offline") work uniformly
         normalized_spends: Dict[str, float] = {k: float(v or 0.0) for k, v in monthly_spend_profile.items()}
-        if "upispend" not in normalized_spends and "upi_offline" in normalized_spends:
-            normalized_spends["upispend"] = normalized_spends.pop("upi_offline")
+        if "upi_offline" in normalized_spends:
+            upi_val = normalized_spends.pop("upi_offline")
+            if "upispend" not in normalized_spends:
+                normalized_spends["upispend"] = upi_val
 
         # Convert cards for utilization engine
         util_inputs = [
@@ -163,22 +192,159 @@ class SpendCapitalizationOrchestrator:
 
     def synthesize(
         self,
-        context: LLMOrchestratorContext
+        context: LLMOrchestratorContext,
+        allow_external_ai_cards: Optional[bool] = None,
     ) -> SpendCapitalizationOutput:
         """
         Synthesizes the LLM response adhering strictly to the Fiduciary Coach rules,
         then validates through all 5 post-LLM linter gates.
+        Falls back cleanly to deterministic catalog scoring if no external API key
+        is configured or if the upstream LLM request fails.
         """
+        deterministic_baseline = self._generate_structured_payload(context)
+        use_external_ai = (
+            allow_external_ai_cards
+            if allow_external_ai_cards is not None
+            else os.getenv("ALLOW_EXTERNAL_AI_CARDS", "true").strip().lower() == "true"
+        )
+
         # If an external LLM client is provided, invoke it
         if self.llm_client:
             prompt = get_system_prompt(context.preferred_language)
-            user_msg = context.model_dump_json()
-            raw_response = self.llm_client(prompt, user_msg)
-            return PostLLMOutputLinter.lint_and_repair(raw_response, context, self.catalog_repo)
+            eligible_cards_summary = [
+                {
+                    "card_catalog_id": c.card_catalog_id,
+                    "card_name": c.card_name,
+                    "issuer_bank": c.issuer_bank,
+                    "annual_fee_inr": float(c.annual_fee_inr),
+                    "is_upi_enabled": c.is_upi_enabled,
+                    "category_earn_rules": c.category_earn_rules,
+                }
+                for c in self.catalog_repo.search_cards(income_tier=context.monthly_income_tier)
+            ]
+            user_payload = json.dumps(
+                {
+                    "context": json.loads(context.model_dump_json()),
+                    "eligible_catalog_cards": eligible_cards_summary,
+                    "deterministic_baseline_totals": {
+                        "credit_hygiene_audit": deterministic_baseline.get("credit_hygiene_audit"),
+                        "unclaimed_annual_value_inr": deterministic_baseline.get("how_your_spends_capitalize", {}).get("unclaimed_annual_value_inr"),
+                        "luxury_value_inr": deterministic_baseline.get("how_your_spends_capitalize", {}).get("luxury_value_inr"),
+                        "net_roi_inr": deterministic_baseline.get("how_your_spends_capitalize", {}).get("net_roi_inr"),
+                        "effective_reward_rate_pct": deterministic_baseline.get("how_your_spends_capitalize", {}).get("effective_reward_rate_pct"),
+                    },
+                }
+            )
+            try:
+                raw_response = self.llm_client(prompt, user_payload)
+            except Exception as exc:
+                logger.warning("External LLM call failed (%s); falling back to deterministic catalog engine.", exc)
+                raw_response = None
 
-        # In-built zero-hallucination deterministic synthesis engine
-        synthesized_dict = self._generate_structured_payload(context)
-        return PostLLMOutputLinter.lint_and_repair(synthesized_dict, context, self.catalog_repo)
+            if isinstance(raw_response, dict) and raw_response:
+                # Backfill any omitted top-level or nested deterministic sections so LLM output never fails schema validation
+                for top_key, det_val in deterministic_baseline.items():
+                    if top_key not in raw_response or raw_response[top_key] is None:
+                        raw_response[top_key] = det_val
+                    elif isinstance(det_val, dict) and isinstance(raw_response[top_key], dict):
+                        for nested_key, nested_val in det_val.items():
+                            raw_response[top_key].setdefault(nested_key, nested_val)
+
+                # Always enforce ground-truth deterministic hygiene numbers
+                det_hygiene = deterministic_baseline["credit_hygiene_audit"]
+                for k in ("utilization_pct", "utilization_zone", "total_credit_limit_inr", "total_outstanding_inr", "paydown_for_30_pct_inr", "paydown_for_50_pct_inr"):
+                    raw_response["credit_hygiene_audit"][k] = det_hygiene[k]
+
+                raw_response["recommendation_source"] = "EXTERNAL_LLM"
+                raw_response["ai_external_cards_enabled"] = use_external_ai
+                try:
+                    return PostLLMOutputLinter.lint_and_repair(
+                        raw_response,
+                        context,
+                        self.catalog_repo,
+                        allow_external_ai_cards=use_external_ai,
+                    )
+                except LinterSecurityException:
+                    raise
+                except Exception as exc:
+                    logger.warning("External LLM payload failed schema validation (%s); falling back to deterministic catalog engine.", exc)
+
+        # In-built deterministic catalog synthesis engine
+        deterministic_baseline["recommendation_source"] = "CATALOG_DETERMINISTIC"
+        deterministic_baseline["ai_external_cards_enabled"] = False
+        return PostLLMOutputLinter.lint_and_repair(deterministic_baseline, context, self.catalog_repo)
+
+    @staticmethod
+    def _card_rate_for_category(card: CardCatalog, spend_key: str) -> float:
+        """Returns the deterministic earn rate for a user spend key on a catalog card."""
+        if spend_key in ("upispend", "upi_offline") and not card.is_upi_enabled:
+            return 0.0
+        cat_rule_key, excl_key, _ = _SPEND_CATEGORY_META.get(spend_key, ("base", spend_key, spend_key))
+        if card.exclusions.get(excl_key, False) or card.exclusions.get(spend_key, False):
+            return 0.0
+        rules = card.category_earn_rules or {}
+        if cat_rule_key in rules:
+            return float(rules[cat_rule_key])
+        if cat_rule_key == "flights_hotels" and "travel_edge" in rules:
+            return float(rules["travel_edge"])
+        return float(rules.get("base", 0.01))
+
+    @classmethod
+    def _score_catalog_card_for_spends(
+        cls,
+        card: CardCatalog,
+        monthly_spend_profile: Dict[str, float],
+    ) -> Dict[str, Any]:
+        """Scores an eligible catalog card against the user's annualized category spends."""
+        annual_spends = {k: float(v or 0.0) * 12.0 for k, v in monthly_spend_profile.items() if float(v or 0.0) > 0}
+        total_annual_spend = sum(annual_spends.values())
+        non_upi_annual_spend = sum(amt for k, amt in annual_spends.items() if k not in ("upispend", "upi_offline"))
+        waiver_eligible_spend = total_annual_spend if card.is_upi_enabled else non_upi_annual_spend
+
+        gross_reward = 0.0
+        category_gains: List[tuple] = []
+        for spend_key, annual_amt in annual_spends.items():
+            rate = cls._card_rate_for_category(card, spend_key)
+            gain = annual_amt * rate
+            gross_reward += gain
+            if gain > 0:
+                _, _, label = _SPEND_CATEGORY_META.get(spend_key, ("base", spend_key, spend_key))
+                category_gains.append((gain, rate * 100.0, label))
+
+        base_fee = float(card.annual_fee_inr or 0.0)
+        waiver_threshold = float(card.fee_waiver_spend_inr) if card.fee_waiver_spend_inr is not None else None
+        fee_waived = card.is_lifetime_free or base_fee == 0.0 or (waiver_threshold is not None and waiver_eligible_spend >= waiver_threshold)
+        effective_fee = 0.0 if fee_waived else round(base_fee * 1.18, 2)
+        renewal_offset = 0.0 if fee_waived else float(card.renewal_benefit_val_inr or 0.0)
+
+        net_roi = round(gross_reward + renewal_offset - effective_fee, 2)
+        err_pct = round((net_roi / total_annual_spend) * 100.0, 2) if total_annual_spend > 0 else round(float(card.category_earn_rules.get("base", 0.01)) * 100.0, 2)
+
+        category_gains.sort(key=lambda item: item[0], reverse=True)
+        top_drivers = [f"{label} ({rate:.1f}% → ₹{round(gain):,}/yr)" for gain, rate, label in category_gains[:2]]
+        driver_text = " + ".join(top_drivers) if top_drivers else ", ".join(card.target_segments[:2] or ["Everyday Spends"])
+        if card.is_lifetime_free or base_fee == 0.0:
+            fee_note = "Lifetime Free (₹0 fee)."
+        elif fee_waived and waiver_threshold is not None:
+            fee_note = f"₹{int(base_fee):,} fee 100% waived (eligible spend ≥ ₹{int(waiver_threshold):,})."
+        elif waiver_threshold is not None:
+            gap = round(max(0.0, waiver_threshold - waiver_eligible_spend))
+            fee_note = f"Net after ₹{int(base_fee):,} + 18% GST fee (₹{gap:,} away from waiver)."
+        elif renewal_offset > 0:
+            fee_note = f"Includes ₹{int(renewal_offset):,} renewal/stay offset vs ₹{int(base_fee):,} + 18% GST fee."
+        else:
+            fee_note = f"Net after ₹{int(base_fee):,} + 18% GST annual fee."
+
+        return {
+            "card_catalog_id": card.card_catalog_id,
+            "card_name": card.card_name,
+            "issuer_bank": card.issuer_bank,
+            "annual_fee_inr": base_fee,
+            "effective_return_rate_pct": max(0.0, err_pct),
+            "net_roi_inr": net_roi,
+            "is_rupay_upi": bool(card.is_upi_enabled),
+            "justification": f"Best match for your {driver_text}. {fee_note}",
+        }
 
     def _generate_structured_payload(self, context: LLMOrchestratorContext) -> Dict[str, Any]:
         """
@@ -283,12 +449,11 @@ class SpendCapitalizationOrchestrator:
             "low_value_warning": "Never redeem points for generic gift cards, statement credit, or merchandise catalogues at 1 pt = ₹0.20."
         }
 
-        # 8. Recommended Card Mix (Mandatory RuPay UPI + Core Cards)
-        # Select RuPay card
+        # 8. Recommended Card Mix (1 Mandatory RuPay UPI + Top 2 Spend-Matched Core/Luxury = 3 Cards)
         upi_spend = context.monthly_spend_profile.get("upispend", 0.0)
         annual_upi_spend = upi_spend * 12
 
-        if annual_upi_spend >= 150000.0 and context.monthly_income_tier in (IncomeTierEnum.TIER_2_20K_TO_50K.value, IncomeTierEnum.TIER_3_50K_TO_1L.value, IncomeTierEnum.TIER_3_50K_TO_1_5L.value):
+        if annual_upi_spend >= 150000.0 and context.monthly_income_tier != IncomeTierEnum.TIER_1_UP_TO_20K.value:
             mandatory_rupay = {
                 "card_catalog_id": "KIWI_NEON",
                 "card_name": "Kiwi Neon Virtual RuPay Subscription Card",
@@ -297,7 +462,7 @@ class SpendCapitalizationOrchestrator:
                 "effective_return_rate_pct": 5.0,
                 "net_roi_inr": round((annual_upi_spend * 0.05) - 999.0, 2),
                 "is_rupay_upi": True,
-                "justification": "Your UPI spend exceeds ₹1,50,000/yr, comfortably crossing the Kiwi Neon ₹999 breakeven threshold for 5% cashback."
+                "justification": f"Your ₹{int(annual_upi_spend):,}/yr UPI spend crosses the ₹1,50,000 breakeven for 5% cashback (net after ₹999 fee)."
             }
         else:
             mandatory_rupay = {
@@ -311,60 +476,84 @@ class SpendCapitalizationOrchestrator:
                 "justification": "Lifetime-free virtual RuPay card capturing 1.5% cashback on everyday merchant QR payments."
             }
 
-        # Core cards based on tier
-        core_cards = []
-        if context.monthly_income_tier in (IncomeTierEnum.TIER_4_1L_TO_3L.value, IncomeTierEnum.TIER_4_1_5L_TO_3L.value):
-            core_cards.append({
-                "card_catalog_id": "AXIS_ATLAS",
-                "card_name": "Axis Bank Atlas Credit Card",
-                "issuer_bank": "Axis Bank",
-                "annual_fee_inr": 5000.0,
-                "effective_return_rate_pct": 6.5,
-                "net_roi_inr": 28000.0,
-                "is_rupay_upi": False,
-                "justification": "Category leader for travel and hotel points-to-luxury transfers (1:2 ratio)."
-            })
-        elif context.monthly_income_tier == IncomeTierEnum.TIER_5_3L_PLUS.value:
-            core_cards.append({
-                "card_catalog_id": "HDFC_INFINIA_METAL",
-                "card_name": "HDFC Bank Infinia Metal Edition Credit Card",
-                "issuer_bank": "HDFC Bank",
-                "annual_fee_inr": 12500.0,
-                "effective_return_rate_pct": 9.9,
-                "net_roi_inr": 95000.0,
-                "is_rupay_upi": False,
-                "justification": "Top-tier fiduciary luxury travel card with 3.3% base and up to 16.5% SmartBuy reward acceleration."
-            })
-        elif context.monthly_income_tier == IncomeTierEnum.TIER_1_UP_TO_20K.value:
-            core_cards.append({
-                "card_catalog_id": "IDFC_FIRST_WOW",
-                "card_name": "IDFC FIRST WOW Credit Card (Secured FD-Backed)",
-                "issuer_bank": "IDFC FIRST Bank",
-                "annual_fee_inr": 0.0,
-                "effective_return_rate_pct": 1.0,
-                "net_roi_inr": 1200.0,
-                "is_rupay_upi": False,
-                "justification": "Secured FD-backed card designed to safely build credit history with 0 annual fee."
-            })
+        # Score all eligible non-Kiwi cards in catalog against user's actual category spends
+        eligible_cards = [
+            c for c in self.catalog_repo.search_cards(income_tier=context.monthly_income_tier)
+            if c.card_catalog_id not in ("KIWI_AXIS_RUPAY", "KIWI_NEON")
+        ]
+        existing_ids = {c.card_catalog_id or c.card_id for c in context.existing_cards}
+
+        if context.monthly_income_tier == IncomeTierEnum.TIER_1_UP_TO_20K.value:
+            idfc = self.catalog_repo.get_card("IDFC_FIRST_WOW")
+            core_cards = [
+                self._score_catalog_card_for_spends(idfc, context.monthly_spend_profile)
+                if idfc else {
+                    "card_catalog_id": "IDFC_FIRST_WOW",
+                    "card_name": "IDFC FIRST WOW Credit Card (Secured FD-Backed)",
+                    "issuer_bank": "IDFC FIRST Bank",
+                    "annual_fee_inr": 0.0,
+                    "effective_return_rate_pct": 1.0,
+                    "net_roi_inr": 1200.0,
+                    "is_rupay_upi": False,
+                    "justification": "Secured FD-backed card designed to safely build credit history with 0 annual fee."
+                }
+            ]
         else:
-            core_cards.append({
-                "card_catalog_id": "HDFC_MILLENNIA",
-                "card_name": "HDFC Bank Millennia Credit Card",
-                "issuer_bank": "HDFC Bank",
-                "annual_fee_inr": 1000.0,
-                "effective_return_rate_pct": 3.8,
-                "net_roi_inr": 8500.0,
-                "is_rupay_upi": False,
-                "justification": "Optimal 5% cashback on major online shopping and food delivery portals."
-            })
+            scored = [
+                self._score_catalog_card_for_spends(c, context.monthly_spend_profile)
+                for c in eligible_cards
+            ]
+            # Prefer unheld cards with higher net ROI so recommendations improve the user's wallet
+            unheld = [s for s in scored if s["card_catalog_id"] not in existing_ids and s["net_roi_inr"] > 0]
+            held_or_all = [s for s in scored if s["net_roi_inr"] > 0] or scored
+            unheld.sort(key=lambda s: (s["net_roi_inr"], s["effective_return_rate_pct"]), reverse=True)
+            held_or_all.sort(key=lambda s: (s["net_roi_inr"], s["effective_return_rate_pct"]), reverse=True)
+
+            chosen: List[Dict[str, Any]] = []
+            seen_ids = set()
+            for candidate in unheld + held_or_all:
+                if candidate["card_catalog_id"] not in seen_ids:
+                    chosen.append(candidate)
+                    seen_ids.add(candidate["card_catalog_id"])
+                if len(chosen) >= 2:
+                    break
+            core_cards = chosen
 
         card_mix = {
             "mandatory_rupay_upi_card": mandatory_rupay,
             "core_and_luxury_cards": core_cards
         }
 
+        # Recompute category breakdown & aggregate ROI using the actual Top-3 recommended cards
+        recommended_catalog_cards: List[CardCatalog] = []
+        for rec in [mandatory_rupay] + core_cards:
+            c_obj = self.catalog_repo.get_card(rec["card_catalog_id"])
+            if c_obj:
+                recommended_catalog_cards.append(c_obj)
+
+        optimized_breakdown = []
+        for cat, amt in context.monthly_spend_profile.items():
+            best_card_id = mandatory_rupay["card_catalog_id"]
+            best_rate = 0.015 if cat == "upispend" else 0.01
+            if recommended_catalog_cards:
+                best_obj = max(recommended_catalog_cards, key=lambda c_obj: self._card_rate_for_category(c_obj, cat))
+                best_rate_val = self._card_rate_for_category(best_obj, cat)
+                if best_rate_val > 0:
+                    best_card_id = best_obj.card_catalog_id
+                    best_rate = best_rate_val
+                else:
+                    best_rate = 0.0
+            optimized_breakdown.append({
+                "category": cat,
+                "monthly_spend_inr": amt,
+                "recommended_card": best_card_id,
+                "expected_earn_rate_pct": round(best_rate * 100.0, 2),
+                "annual_benefit_inr": round(amt * 12.0 * best_rate, 2)
+            })
+        spends_cap["category_breakdown"] = optimized_breakdown
+
         # Populate aggregate ROI summary on spends_cap from deterministic category & card calculations
-        unclaimed_annual = round(sum(item["annual_benefit_inr"] for item in cat_breakdown), 2)
+        unclaimed_annual = round(sum(item["annual_benefit_inr"] for item in optimized_breakdown), 2)
         total_fees_with_gst = round(
             (mandatory_rupay["annual_fee_inr"] + sum(c["annual_fee_inr"] for c in core_cards)) * 1.18,
             2,
@@ -419,9 +608,42 @@ class SpendCapitalizationOrchestrator:
 
         existing_diag = {
             "is_blank_portfolio": is_blank,
-            "overlap_and_fee_leakage": "No annual fee leakages identified." if is_blank else "Consolidate duplicate cashback cards to avoid unnecessary annual fees.",
+            "overlap_and_fee_leakage": "No active credit cards linked yet — let's build your first zero-fee Spend & Earn mix." if is_blank else "Consolidate duplicate cashback cards to avoid unnecessary annual fees.",
             "keep_downgrade_close_matrix": portfolio_matrix
         }
+
+        # 10. Active Devaluation Alerts via DevaluationAndLaunchMatcher (Section 7.4 / TC-CC-010)
+        held_catalog_ids = {
+            c.card_catalog_id or c.card_id
+            for c in context.existing_cards
+        }
+        card_names_map = {c.card_catalog_id: c.card_name for c in self.catalog_repo.get_all_cards()}
+        matched_devals = DevaluationAndLaunchMatcher.match_devaluations(
+            user_held_card_ids=held_catalog_ids,
+            active_events=self.catalog_repo.get_active_devaluation_events(),
+            card_names_map=card_names_map,
+        )
+        devaluation_alerts_out = [
+            {
+                "card_id": ev.card_catalog_id,
+                "card_name": ev.card_name,
+                "severity": ev.severity.value,
+                "summary": ev.impact_summary,
+                "pivot_advice": f"Fiduciary Pivot: Shift affected spends away from {ev.card_name} ({ev.new_rule}) toward higher-ROI alternatives in your tier.",
+            }
+            for ev in matched_devals
+        ]
+
+        # 11. First 90-Day Credit Playbook for Blank / New-to-Credit profiles (TC-CC-004)
+        first_90_day_playbook = (
+            [
+                "Days 1–30: Activate 1 Lifetime Free RuPay UPI card + 1 LTF / Secured FD-backed card (₹0 annual fee); route only regular kirana & bills.",
+                "Days 31–60: Keep combined utilization strictly ≤ 30% of limit and set auto-pay for 100% Total Amount Due (TAD) — never Minimum Amount Due.",
+                "Days 61–90: Keep zero new hard inquiries for 90 days; review your growing CIBIL history before considering any rewards card upgrade."
+            ]
+            if is_blank
+            else None
+        )
 
         return {
             "monthly_income_tier": context.monthly_income_tier,
@@ -433,5 +655,7 @@ class SpendCapitalizationOrchestrator:
             "how_your_spends_capitalize": spends_cap,
             "redemption_wisdom": redemption_wisdom,
             "recommended_card_mix": card_mix,
-            "existing_portfolio_diagnostics": existing_diag
+            "existing_portfolio_diagnostics": existing_diag,
+            "devaluation_alerts": devaluation_alerts_out,
+            "first_90_day_playbook": first_90_day_playbook,
         }

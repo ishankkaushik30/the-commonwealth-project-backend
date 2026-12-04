@@ -86,6 +86,7 @@ from src.orchestrator import (
     PostLLMOutputLinter,
     SpendCapitalizationOrchestrator,
     SpendCapitalizationOutput,
+    build_env_llm_client,
     lint_llm_output,
 )
 from src.bureau_service import (
@@ -278,7 +279,10 @@ def create_gateway_app(
     )
 
     catalog_repo = CardCatalogRepository(cache_manager=cache)
-    orchestrator = SpendCapitalizationOrchestrator(catalog_repo=catalog_repo)
+    orchestrator = SpendCapitalizationOrchestrator(
+        catalog_repo=catalog_repo,
+        llm_client=build_env_llm_client(),
+    )
 
     # In-memory Tab 4B user state and guest ephemeral state
     user_tab4b_holdings: Dict[UUID, Dict[str, Any]] = {}
@@ -1222,13 +1226,15 @@ def create_gateway_app(
         has_no_cards = bool(scrubbed.get("has_no_credit_cards", False))
         cards = scrubbed.get("cards") if scrubbed.get("cards") is not None else scrubbed.get("existing_cards", [])
         spend_profile = scrubbed.get("monthly_spend_profile") if scrubbed.get("monthly_spend_profile") is not None else scrubbed.get("monthly_spends", {})
+        income_tier_override = scrubbed.get("monthly_income_tier")
 
         if auth.is_guest:
             anon_token = auth.guest_session_id
             guest_tab4b_holdings[auth.guest_session_id] = {
                 "has_no_credit_cards": has_no_cards,
                 "cards": cards,
-                "monthly_spend_profile": spend_profile
+                "monthly_spend_profile": spend_profile,
+                "monthly_income_tier": income_tier_override,
             }
             cache.invalidate_user_credit_diagnostics(anon_token)
             return {
@@ -1245,7 +1251,8 @@ def create_gateway_app(
         user_tab4b_holdings[auth.user_id] = {
             "has_no_credit_cards": has_no_cards,
             "cards": cards,
-            "monthly_spend_profile": spend_profile
+            "monthly_spend_profile": spend_profile,
+            "monthly_income_tier": income_tier_override,
         }
         cache.invalidate_user_credit_diagnostics(anon_token)
 
@@ -1315,7 +1322,7 @@ def create_gateway_app(
                 })
 
         # Income tier resolution
-        tier = req_payload.get("monthly_income_tier")
+        tier = req_payload.get("monthly_income_tier") or stored_data.get("monthly_income_tier")
         if not tier:
             if auth.is_authenticated and auth.user_id in user_hydration_store:
                 tier = user_hydration_store[auth.user_id].tab4b_credit_cards.user_credit_profile.monthly_income_tier
@@ -1347,8 +1354,9 @@ def create_gateway_app(
         )
 
         # 4. LLM Synthesis & Mandatory 5-Gate Output Linter
+        allow_external = req_payload.get("allow_ai_external_cards")
         try:
-            output = orchestrator.synthesize(context)
+            output = orchestrator.synthesize(context, allow_external_ai_cards=allow_external)
         except LinterSecurityException as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

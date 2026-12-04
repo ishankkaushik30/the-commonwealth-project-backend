@@ -31,6 +31,7 @@ from src.orchestrator.linter import (
     lint_llm_output,
     record_linter_alert,
 )
+from src.orchestrator.llm_client import build_env_llm_client, has_configured_llm_key
 from src.orchestrator.orchestrator import SpendCapitalizationOrchestrator
 from src.orchestrator.system_prompt import SYSTEM_PROMPTS, get_system_prompt
 
@@ -60,8 +61,10 @@ __all__ = [
     "PostLLMOutputLinter",
     "lint_llm_output",
     "record_linter_alert",
-    # Orchestrator
+    # Orchestrator & LLM Client
     "SpendCapitalizationOrchestrator",
+    "build_env_llm_client",
+    "has_configured_llm_key",
     # Prompts
     "SYSTEM_PROMPTS",
     "get_system_prompt",

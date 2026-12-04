@@ -105,7 +105,8 @@ class PostLLMOutputLinter:
         cls,
         output_data: Union[Dict[str, Any], SpendCapitalizationOutput],
         context: LLMOrchestratorContext,
-        catalog_repo: CardCatalogRepository
+        catalog_repo: CardCatalogRepository,
+        allow_external_ai_cards: bool = False,
     ) -> SpendCapitalizationOutput:
         """
         Executes all 5 gates sequentially. Returns a repaired and validated SpendCapitalizationOutput,
@@ -133,9 +134,14 @@ class PostLLMOutputLinter:
         cls._execute_gate_2_mandatory_rupay_upi(raw_payload, context, catalog_repo)
 
         # ----------------------------------------------------------------------
-        # GATE 3: CATALOG GROUNDING CHECK
+        # GATE 3: CATALOG GROUNDING CHECK (WITH OPTIONAL AI EXTERNAL DISCOVERY)
         # ----------------------------------------------------------------------
-        cls._execute_gate_3_catalog_grounding(raw_payload, context, catalog_repo)
+        cls._execute_gate_3_catalog_grounding(
+            raw_payload,
+            context,
+            catalog_repo,
+            allow_external_ai_cards=allow_external_ai_cards,
+        )
 
         # ----------------------------------------------------------------------
         # GATE 4: ANCHOR CARD & SAFE-CLOSURE LOCK
@@ -283,11 +289,13 @@ class PostLLMOutputLinter:
         cls,
         payload: Dict[str, Any],
         context: LLMOrchestratorContext,
-        catalog_repo: CardCatalogRepository
+        catalog_repo: CardCatalogRepository,
+        allow_external_ai_cards: bool = False,
     ) -> None:
         """
-        Ensures all emitted card_catalog_ids exist in existing_cards or eligible_catalog_subset.
-        Zero hallucinated cards.
+        Ensures emitted card_catalog_ids ground in the catalog, OR when
+        allow_external_ai_cards=True preserves real AI-discovered market cards
+        tagged with is_catalog_grounded=False while still blocking obvious fakes.
         """
         allowed_ids: Set[str] = set(context.eligible_catalog_subset)
         for card in context.existing_cards:
@@ -304,6 +312,12 @@ class PostLLMOutputLinter:
         for card in core_cards:
             cid = card.get("card_catalog_id")
             if cid in allowed_ids or cid in canonical_ids:
+                card.setdefault("is_catalog_grounded", True)
+                card.setdefault("source_badge", "Catalog Verified")
+                grounded_core_cards.append(card)
+            elif allow_external_ai_cards and cls._is_valid_external_ai_card(card):
+                card["is_catalog_grounded"] = False
+                card["source_badge"] = "AI External Suggestion"
                 grounded_core_cards.append(card)
             else:
                 record_linter_alert(
@@ -329,6 +343,18 @@ class PostLLMOutputLinter:
                     details={"hallucinated_id": cid}
                 )
                 item["card_catalog_id"] = None
+
+    @staticmethod
+    def _is_valid_external_ai_card(card: Dict[str, Any]) -> bool:
+        """Sanity check preventing dummy/placeholder cards from passing as external AI picks."""
+        cid = str(card.get("card_catalog_id") or "").strip()
+        name = str(card.get("card_name") or "").strip()
+        bank = str(card.get("issuer_bank") or "").strip()
+        if not cid or not name or not bank:
+            return False
+        blocked_tokens = ("hallucinated", "fake", "dummy", "test_card")
+        combined = f"{cid} {name} {bank}".lower()
+        return not any(tok in combined for tok in blocked_tokens)
 
     # --------------------------------------------------------------------------
     # GATE 4 IMPLEMENTATION
@@ -450,8 +476,14 @@ class PostLLMOutputLinter:
 def lint_llm_output(
     output_data: Union[Dict[str, Any], SpendCapitalizationOutput],
     context: LLMOrchestratorContext,
-    catalog_repo: Optional[CardCatalogRepository] = None
+    catalog_repo: Optional[CardCatalogRepository] = None,
+    allow_external_ai_cards: bool = False,
 ) -> SpendCapitalizationOutput:
     """Convenience functional wrapper for PostLLMOutputLinter."""
     repo = catalog_repo or CardCatalogRepository()
-    return PostLLMOutputLinter.lint_and_repair(output_data, context, repo)
+    return PostLLMOutputLinter.lint_and_repair(
+        output_data,
+        context,
+        repo,
+        allow_external_ai_cards=allow_external_ai_cards,
+    )

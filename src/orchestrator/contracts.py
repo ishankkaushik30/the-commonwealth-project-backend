@@ -137,6 +137,8 @@ class RecommendedCardItem(BaseModel):
     net_roi_inr: float
     is_rupay_upi: bool
     justification: str
+    is_catalog_grounded: bool = True
+    source_badge: Optional[str] = None
 
 
 class RecommendedCardMix(BaseModel):
@@ -148,7 +150,7 @@ class KeepDowngradeCloseItem(BaseModel):
     card_id: str
     card_catalog_id: Optional[str] = None
     card_name: str
-    action: Literal["KEEP", "DOWNGRADE", "CONSIDER_CLOSE"]
+    action: Literal["KEEP", "DOWNGRADE", "CONSIDER_CLOSE", "KEEP_ANCHOR", "KEEP_OPTIMIZE", "REQUEST_LTF_DOWNGRADE"]
     rationale: str
     safe_to_close: bool = False
 
@@ -174,3 +176,7 @@ class SpendCapitalizationOutput(BaseModel):
     redemption_wisdom: RedemptionWisdom
     recommended_card_mix: RecommendedCardMix
     existing_portfolio_diagnostics: ExistingPortfolioDiagnostics
+    devaluation_alerts: List[Dict[str, Any]] = Field(default_factory=list)
+    first_90_day_playbook: Optional[List[str]] = None
+    recommendation_source: str = "CATALOG_DETERMINISTIC"
+    ai_external_cards_enabled: bool = False
